@@ -1,22 +1,27 @@
-# main 브랜치에 머지되면 minirun 에 소스 배포한다.
+# staging 브랜치에 푸시되면 staging 에, main 에 푸시되면 승인을 거쳐 production 에 배포한다. 배포 전에 ci.yml 검사를 먼저 돌린다.
 # 원본 템플릿은 Cloud Run 에 배포한다. 이 저장소는 Google Cloud 없이 실습하려고 배포 단계만 minirun 으로 바꿨다.
-#   minirun: 내 컴퓨터에서 Cloud Run 의 동작(서비스, 리비전, 환경변수)을 흉내 내는 실행기
-# 사용법: 이 파일을 .github/workflows/deploy.yml 로 복사한다.
-#   배포 작업은 내 컴퓨터에 설치한 러너(self-hosted, 라벨 minirun)에서 돈다.
-#   러너 폴더의 .env 에 MINIRUN_PY(파이썬 경로), MINIRUN_HOME(minirun 폴더)을 넣어 둔다.
-# 이 파일의 액션 버전은 바꾸지 않는다.
+# 사용법: ci.yml 과 함께 .github/workflows/ 에 복사하고, 기존 deploy.yml 은 지운다.
+#   GitHub 저장소 Settings > Environments 에 staging, production 환경을 만들고,
+#   production 에는 Required reviewers(배포 승인자)를 건다.
+#   환경마다 Variables 에 SERVICE(friend-agent-staging / friend-agent), ENV(staging / production) 를 넣는다.
+#   test 작업은 GitHub 러너(Ubuntu, UTC)에서, deploy 작업은 내 컴퓨터의 러너(self-hosted, 라벨 minirun)에서 돈다.
 name: deploy
 
 on:
   push:
-    branches: [main]
+    branches: [staging, main]
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   deploy:
+    needs: test
     runs-on: [self-hosted, minirun]
+    environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -24,5 +29,5 @@ jobs:
         shell: powershell
         run: |
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          & $env:MINIRUN_PY "$env:MINIRUN_HOME\minirun.py" run deploy friend-agent --source . --update-env-vars "COMMIT_SHA=${{ github.sha }}"
+          & $env:MINIRUN_PY "$env:MINIRUN_HOME\minirun.py" run deploy ${{ vars.SERVICE }} --source . --update-env-vars "COMMIT_SHA=${{ github.sha }},ENV=${{ vars.ENV }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
