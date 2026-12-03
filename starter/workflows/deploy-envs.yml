@@ -1,9 +1,10 @@
 # staging 브랜치에 푸시되면 staging 에, main 에 푸시되면 승인을 거쳐 production 에 배포한다. 배포 전에 ci.yml 검사를 먼저 돌린다.
+# 원본 템플릿은 Cloud Run 에 배포한다. 이 저장소는 Google Cloud 없이 실습하려고 배포 단계만 minirun 으로 바꿨다.
 # 사용법: ci.yml 과 함께 .github/workflows/ 에 복사하고, 기존 deploy.yml 은 지운다.
 #   GitHub 저장소 Settings > Environments 에 staging, production 환경을 만들고,
 #   production 에는 Required reviewers(배포 승인자)를 건다.
 #   환경마다 Variables 에 SERVICE(friend-agent-staging / friend-agent), ENV(staging / production) 를 넣는다.
-#   저장소 공통 Variables: GCP_PROJECT_ID, WIF_PROVIDER, DEPLOY_SA, RUNTIME_SA, BUILD_SA
+#   test 작업은 GitHub 러너(Ubuntu, UTC)에서, deploy 작업은 내 컴퓨터의 러너(self-hosted, 라벨 minirun)에서 돈다.
 name: deploy
 
 on:
@@ -12,7 +13,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   test:
@@ -20,27 +20,14 @@ jobs:
 
   deploy:
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, minirun]
     environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
     steps:
       - uses: actions/checkout@v7
 
-      - uses: google-github-actions/auth@v3
-        with:
-          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
-          service_account: ${{ vars.DEPLOY_SA }}
-
-      - id: deploy
-        uses: google-github-actions/deploy-cloudrun@v3
-        with:
-          service: ${{ vars.SERVICE }}
-          region: us-central1
-          project_id: ${{ vars.GCP_PROJECT_ID }}
-          source: .
-          env_vars: |
-            COMMIT_SHA=${{ github.sha }}
-            ENV=${{ vars.ENV }}
-          flags: --service-account=${{ vars.RUNTIME_SA }} --build-service-account=projects/${{ vars.GCP_PROJECT_ID }}/serviceAccounts/${{ vars.BUILD_SA }}
-
-      - name: 배포 주소
-        run: echo "배포된 주소 ${{ steps.deploy.outputs.url }}"
+      - name: minirun 에 배포
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          & $env:MINIRUN_PY "$env:MINIRUN_HOME\minirun.py" run deploy ${{ vars.SERVICE }} --source . --update-env-vars "COMMIT_SHA=${{ github.sha }},ENV=${{ vars.ENV }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
