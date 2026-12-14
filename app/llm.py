@@ -8,6 +8,14 @@ import json
 import re
 import time
 
+from app import tracing
+
+
+def _usage(response, input_name, output_name):
+    """응답의 토큰 수. 테스트용 가짜 응답처럼 usage 가 없으면 None."""
+    usage = getattr(response, "usage", None)
+    return getattr(usage, input_name, None), getattr(usage, output_name, None)
+
 
 class OpenAICompatibleLLM:
     can_reason = True  # 도구 선택, 기억 정리를 모델에게 맡길 수 있다
@@ -20,23 +28,36 @@ class OpenAICompatibleLLM:
 
     def complete_json(self, system, user):
         """도구 선택처럼 정해진 형식의 답이 필요할 때. JSON 하나를 받아 dict로 돌려준다."""
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            response_format={"type": "json_object"},
+            model=self.model, messages=messages, response_format={"type": "json_object"},
         )
-        return json.loads(response.choices[0].message.content)
+        text = response.choices[0].message.content
+        tracing.record_llm(getattr(response, "model", None) or self.model, messages, text,
+                           *_usage(response, "prompt_tokens", "completion_tokens"))
+        return json.loads(text)
 
     def complete_text(self, messages):
         response = self.client.chat.completions.create(model=self.model, messages=messages)
-        return response.choices[0].message.content.strip()
+        text = response.choices[0].message.content.strip()
+        tracing.record_llm(getattr(response, "model", None) or self.model, messages, text,
+                           *_usage(response, "prompt_tokens", "completion_tokens"))
+        return text
 
     def chat_stream(self, messages):
         """답을 만들어지는 대로 조금씩 돌려준다(스트리밍)."""
-        response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True)
+        # 토큰 수는 스트림의 마지막 조각(usage)으로 받는다
+        response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True,
+                                                       stream_options={"include_usage": True})
+        text, model, usage = "", self.model, (None, None)
         for event in response:
+            model = getattr(event, "model", None) or model
+            if getattr(event, "usage", None):
+                usage = _usage(event, "prompt_tokens", "completion_tokens")
             if event.choices and event.choices[0].delta.content:
+                text += event.choices[0].delta.content
                 yield event.choices[0].delta.content
+        tracing.record_llm(model, messages, text, *usage)
 
 
 class ClaudeLLM:
@@ -87,25 +108,39 @@ class ClaudeLLM:
     def complete_json(self, system, user):
         """정해진 형식의 답이 필요할 때. 답에서 JSON 객체 하나를 찾아 dict로 돌려준다."""
         system = system + "\n\n반드시 JSON 객체 하나만 출력한다. 설명이나 코드 블록 표시는 붙이지 않는다."
-        response = self.client.beta.messages.create(**self._request(system, [{"role": "user", "content": user}]))
+        turns = [{"role": "user", "content": user}]
+        response = self.client.beta.messages.create(**self._request(system, turns))
+        self._record(response, system, turns, self._text(response))
         if response.stop_reason == "refusal":
             raise ValueError("Claude가 요청을 거절했습니다.")
         return parse_json_object(self._text(response))
 
     def complete_text(self, messages):
         system, turns = self.to_claude(messages)
-        return self._text(self.client.beta.messages.create(**self._request(system, turns)))
+        response = self.client.beta.messages.create(**self._request(system, turns))
+        text = self._text(response)
+        self._record(response, system, turns, text)
+        return text
+
+    def _record(self, response, system, turns, text):
+        # 거절되어 다른 모델이 이어서 답했으면 실제로 답한 모델 이름이 response.model 에 들어 있다
+        tracing.record_llm(getattr(response, "model", None) or self.model,
+                           [{"role": "system", "content": system}, *turns], text,
+                           *_usage(response, "input_tokens", "output_tokens"))
 
     def chat_stream(self, messages):
         """답을 만들어지는 대로 조금씩 돌려준다(스트리밍)."""
         system, turns = self.to_claude(messages)
         with self.client.beta.messages.stream(**self._request(system, turns)) as stream:
-            sent = False
+            reply = ""
             for text in stream.text_stream:
-                sent = True
+                reply += text
                 yield text
-            if stream.get_final_message().stop_reason == "refusal" and not sent:
-                yield self.REFUSAL_NOTICE
+            final = stream.get_final_message()
+            if final.stop_reason == "refusal" and not reply:
+                reply = self.REFUSAL_NOTICE
+                yield reply
+            self._record(final, system, turns, reply)
 
 
 def parse_json_object(text):
@@ -150,14 +185,25 @@ class FakeLLM:
             body = "그랬군요. 조금 더 이야기해 줄래요?" if polite else "그랬구나. 조금 더 얘기해 줄래?"
         return f"(가짜 응답) {body}"
 
+    @staticmethod
+    def _tokens(messages):
+        """가짜 토큰 수: 띄어쓰기로 나눈 조각 수. 실제 모델의 토큰 수와는 다르다."""
+        return sum(len(m["content"].split()) for m in messages)
+
+    def _record(self, messages, text):
+        tracing.record_llm(self.model, messages, text, self._tokens(messages), len(text.split()))
+
     def complete_text(self, messages):
-        return self._reply(messages)
+        text = self._reply(messages)
+        self._record(messages, text)
+        return text
 
     def chat_stream(self, messages):
         text = self._reply(messages)
         for i in range(0, len(text), 4):
             time.sleep(self.delay)
             yield text[i:i + 4]
+        self._record(messages, text)
 
 
 def make_llm(settings):
